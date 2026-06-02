@@ -27,7 +27,9 @@ t_raw = {
 
 SCALE = 100
 t = {i: int(round(t_raw[i] * SCALE)) for i in t_raw}
+
 P = [(i, i + 1) for i in range(1, 63)]
+
 BIG_M = sum(t.values())
 
 # =========================================================
@@ -36,30 +38,28 @@ BIG_M = sum(t.values())
 st.sidebar.title("⚙️ Ayarlar")
 
 st.sidebar.subheader("🏗️ Hat Parametreleri")
-L = st.sidebar.number_input("Maksimum Yürüme Mesafesi (L)", 0, 100, 4)
-D = st.sidebar.number_input("Hedef Üretim Miktarı (D)", 1, 500, 32)
-T = st.sidebar.number_input("Vardiya Süresi (T - dk)", 1, 1000, 510)
+L = st.sidebar.number_input("Maksimum Yürüme Mesafesi (L)", min_value=0, max_value=100, value=4)
+D = st.sidebar.number_input("Hedef Üretim Miktarı (D)", min_value=1, max_value=500, value=32)
+T = st.sidebar.number_input("Vardiya Süresi (T - dk)", min_value=1, max_value=1000, value=510)
 
 st.sidebar.subheader("⚖️ Optimizasyon Kısıtları")
 U_MAX = st.sidebar.slider("Maks. Operatör Doluluğu (U_MAX)", 0.10, 1.00, 0.95, 0.01)
 
 st.sidebar.subheader("⏱️ Çözüm Ayarları")
-time_limit = st.sidebar.slider("Senaryo Başına Süre Limiti (sn)", 5, 120, 30)
-min_worker = st.sidebar.number_input("Minimum Operatör Sayısı", 1, 36, 1)
-max_worker = st.sidebar.number_input("Maksimum Operatör Sayısı", 1, 36, 36)
-
-selected_worker = st.sidebar.slider(
-    "Detaylı Rapor İçin Operatör Seç",
-    1, 36, 29
-)
+time_limit = st.sidebar.slider("Her Senaryo İçin Süre Limiti (sn)", 5, 120, 30)
+epsilon_choice = st.sidebar.slider("Detaylı Rapor İçin Operatör Seç", 1, 36, 29)
 
 run_button = st.sidebar.button("🚀 Tüm Senaryoları Hesapla ve Analiz Et")
 
 # =========================================================
-# MODEL
+# MODEL FONKSİYONU - COLAB İLE AYNI
 # =========================================================
-def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
-    d = {j: {k: 2 * abs(j - k) for k in J} for j in J}
+def solve_model(exact_workers=None, time_limit=30):
+
+    d = {
+        j: {k: 2 * abs(j - k) for k in J}
+        for j in J
+    }
 
     model = cp_model.CpModel()
 
@@ -76,7 +76,11 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
         model.Add(sum(x[i, j] for j in J) == 1)
 
     for i, h in P:
-        model.Add(sum(j * x[i, j] for j in J) <= sum(j * x[h, j] for j in J))
+        model.Add(
+            sum(j * x[i, j] for j in J)
+            <=
+            sum(j * x[h, j] for j in J)
+        )
 
     for j in J:
         model.Add(l[j] == sum(t[i] * x[i, j] for i in I))
@@ -97,10 +101,6 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
     for w in W:
         model.Add(sum(q[w, j] for j in J) <= C)
 
-        # Operatör doluluk kısıtı:
-        # D * ürün başı yük <= U_MAX * T
-        model.Add(D * sum(q[w, j] for j in J) <= int(U_MAX * T * SCALE))
-
     for j in J:
         model.Add(l[j] <= C)
 
@@ -110,7 +110,8 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
                 if j < k and d[j][k] > L:
                     model.Add(y[w, j] + y[w, k] <= 1)
 
-    model.Add(sum(z[w] for w in W) == exact_workers)
+    if exact_workers is not None:
+        model.Add(sum(z[w] for w in W) == exact_workers)
 
     model.Minimize(C)
 
@@ -123,12 +124,14 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
     if status not in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
         return None
 
+    C_value = solver.Value(C) / SCALE
+
     solution = {
-        "C": solver.Value(C) / SCALE,
+        "C": C_value,
         "used_workers": sum(solver.Value(z[w]) for w in W),
+        "stations_of_worker": {w: [] for w in W},
         "ops_of_station": {j: [] for j in J},
         "station_loads": {j: solver.Value(l[j]) / SCALE for j in J},
-        "stations_of_worker": {w: [] for w in W},
         "worker_load_per_product": {
             w: sum(solver.Value(q[w, j]) for j in J) / SCALE for w in W
         },
@@ -138,11 +141,10 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
         "worker_U": {
             w: 100 * ((D / T) * (sum(solver.Value(q[w, j]) for j in J) / SCALE))
             for w in W
-        }
+        },
+        "reachable_output": T / C_value if C_value > 0 else float("inf"),
+        "meets_target": (T / C_value >= D - 1e-6) if C_value > 0 else True,
     }
-
-    solution["reachable_output"] = T / solution["C"] if solution["C"] > 0 else 0
-    solution["meets_target"] = solution["reachable_output"] >= D
 
     for i in I:
         for j in J:
@@ -156,122 +158,179 @@ def solve_model(exact_workers, L, D, T, U_MAX, time_limit):
 
     return solution
 
+
 # =========================================================
-# ARAYÜZ
+# ANA EKRAN
 # =========================================================
 st.title("🏭 Montaj Hattı Dengeleme & Operatör Atama Sistemi")
-st.write("Google OR-Tools CP-SAT Solver tabanlı dinamik optimizasyon arayüzü.")
+st.write("Google OR-Tools CP-SAT Solver tabanlı gelişmiş optimizasyon arayüzü.")
 
 if run_button:
-    if min_worker > max_worker:
-        st.error("Minimum operatör sayısı maksimumdan büyük olamaz.")
-        st.stop()
 
     results = {}
 
-    progress = st.progress(0)
-    status_text = st.empty()
+    progress_bar = st.progress(0)
+    status_area = st.empty()
 
-    worker_range = list(range(min_worker, max_worker + 1))
+    for idx, eps in enumerate(range(1, len(W) + 1)):
+        status_area.info(f"{eps} operatörlü senaryo çözülüyor...")
 
-    for idx, eps in enumerate(worker_range):
-        status_text.write(f"🔄 {eps} operatörlü senaryo çözülüyor...")
-        results[eps] = solve_model(eps, L, D, T, U_MAX, time_limit)
-        progress.progress((idx + 1) / len(worker_range))
+        results[eps] = solve_model(
+            exact_workers=eps,
+            time_limit=time_limit
+        )
+
+        progress_bar.progress((idx + 1) / len(W))
 
     st.session_state["results"] = results
-    st.success("Tüm senaryolar tamamlandı.")
 
+    status_area.success("Tüm senaryolar çözüldü.")
+
+
+# =========================================================
+# SONUÇLAR
+# =========================================================
 if "results" in st.session_state:
+
     results = st.session_state["results"]
 
-    summary_rows = []
+    feasible_eps = [e for e, res in results.items() if res is not None]
 
-    for eps, res in results.items():
-        if res is None:
-            summary_rows.append({
-                "İşçi Sayısı": eps,
-                "Çevrim Süresi": "Infeasible",
-                "İstasyon": "-",
-                "Kapasite": "-",
-                "Durum": "Uygun çözüm yok"
-            })
+    if not feasible_eps:
+        st.error("Hiçbir operatör sayısı için çözüm bulunamadı.")
+
+    else:
+        ideal_C = min(results[e]["C"] for e in feasible_eps)
+        ideal_Z = min(results[e]["used_workers"] for e in feasible_eps)
+
+        nadir_C = max(results[e]["C"] for e in feasible_eps)
+        nadir_Z = max(results[e]["used_workers"] for e in feasible_eps)
+
+        col1, col2 = st.columns(2)
+        col1.metric("İdeal Nokta", f"({ideal_C:.2f}, {ideal_Z:.2f})")
+        col2.metric("Nadir Nokta", f"({nadir_C:.2f}, {nadir_Z:.2f})")
+
+        summary_data = []
+
+        for eps in sorted(results.keys()):
+            res = results[eps]
+
+            if res is None:
+                summary_data.append({
+                    "Epsilon": eps,
+                    "F1 (C)": "Infeasible",
+                    "F2 (Z)": "-",
+                    "Ulaşılabilir Üretim": "-",
+                    "Hedef?": "-"
+                })
+            else:
+                summary_data.append({
+                    "Epsilon": eps,
+                    "F1 (C)": round(res["C"], 2),
+                    "F2 (Z)": res["used_workers"],
+                    "Ulaşılabilir Üretim": round(res["reachable_output"], 2),
+                    "Hedef?": "Evet" if res["meets_target"] else "Hayır"
+                })
+
+        summary_df = pd.DataFrame(summary_data)
+
+        st.subheader("📊 Epsilon Senaryo Tablosu")
+        st.dataframe(summary_df, use_container_width=True)
+
+        chart_df = summary_df[summary_df["F1 (C)"] != "Infeasible"].copy()
+        chart_df["F1 (C)"] = chart_df["F1 (C)"].astype(float)
+
+        st.subheader("📈 Çevrim Süresi Grafiği")
+        st.line_chart(chart_df, x="Epsilon", y="F1 (C)")
+
+        st.divider()
+
+        # =========================================================
+        # DETAYLI RAPOR
+        # =========================================================
+        st.subheader(f"📋 Detaylı Senaryo Raporu | Operatör Sayısı = {epsilon_choice}")
+
+        if epsilon_choice not in results or results[epsilon_choice] is None:
+            st.warning(f"Epsilon = {epsilon_choice} için uygun çözüm bulunamadı.")
+
         else:
-            summary_rows.append({
-                "İşçi Sayısı": eps,
-                "Çevrim Süresi": round(res["C"], 2),
-                "İstasyon": 36,
-                "Kapasite": round(res["reachable_output"], 2),
-                "Durum": "Hedef Sağlanıyor" if res["meets_target"] else "Hedef Sağlanmıyor"
-            })
+            res = results[epsilon_choice]
 
-    summary_df = pd.DataFrame(summary_rows)
+            c1, c2, c3, c4, c5 = st.columns(5)
 
-    st.subheader("📊 Senaryo Özet Tablosu")
-    st.dataframe(summary_df, use_container_width=True)
+            c1.metric("Çevrim Süresi", f"{res['C']:.2f} dk/ürün")
+            c2.metric("Kullanılan Operatör", res["used_workers"])
+            c3.metric("Maks. U", f"%{U_MAX * 100:.2f}")
+            c4.metric("Ulaşılabilir Üretim", f"{res['reachable_output']:.2f}")
+            c5.metric("Hedef Sağlanıyor mu?", "Evet" if res["meets_target"] else "Hayır")
 
-    feasible_results = {e: r for e, r in results.items() if r is not None}
+            st.markdown("### [1] Operasyon → İstasyon Atamaları")
 
-    if feasible_results:
-        best_eps = min(feasible_results, key=lambda e: feasible_results[e]["C"])
-        best_res = feasible_results[best_eps]
+            station_rows = []
 
-        col1, col2, col3, col4 = st.columns(4)
-
-        col1.metric("En İyi Operatör Sayısı", best_eps)
-        col2.metric("Minimum Çevrim Süresi", f"{best_res['C']:.2f} dk")
-        col3.metric("Ulaşılabilir Üretim", f"{best_res['reachable_output']:.2f}")
-        col4.metric("Hedef", "Evet" if best_res["meets_target"] else "Hayır")
-
-        st.subheader("📈 Çevrim Süresi - Operatör Sayısı")
-        chart_df = summary_df[summary_df["Çevrim Süresi"] != "Infeasible"].copy()
-        chart_df["Çevrim Süresi"] = chart_df["Çevrim Süresi"].astype(float)
-        st.line_chart(chart_df, x="İşçi Sayısı", y="Çevrim Süresi")
-
-        st.subheader(f"📋 Detaylı Rapor | Operatör Sayısı = {selected_worker}")
-
-        if selected_worker not in results or results[selected_worker] is None:
-            st.warning("Seçilen operatör sayısı için uygun çözüm bulunamadı.")
-        else:
-            res = results[selected_worker]
-
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Çevrim Süresi", f"{res['C']:.2f} dk/ürün")
-            col2.metric("Kullanılan Operatör", res["used_workers"])
-            col3.metric("Kapasite", f"{res['reachable_output']:.2f} adet/vardiya")
-
-            station_df = pd.DataFrame([
-                {
+            for j in J:
+                station_rows.append({
                     "İstasyon": j,
                     "Operasyonlar": str(res["ops_of_station"][j]),
-                    "Süre": round(res["station_loads"][j], 2)
-                }
-                for j in J
-            ])
+                    "İstasyon Yükü": round(res["station_loads"][j], 2)
+                })
 
-            worker_df = pd.DataFrame([
-                {
-                    "Operatör": w,
-                    "Sorumlu İstasyonlar": str(res["stations_of_worker"][w]),
-                    "Ürün Başı Yük": round(res["worker_load_per_product"][w], 2),
-                    "Vardiya Yükü": round(res["worker_load_per_shift"][w], 2),
-                    "Verimlilik (%)": round(res["worker_U"][w], 2)
-                }
-                for w in W
-                if len(res["stations_of_worker"][w]) > 0
-            ])
-
-            st.markdown("### 🏭 Operasyon → İstasyon Atamaları")
+            station_df = pd.DataFrame(station_rows)
             st.dataframe(station_df, use_container_width=True)
 
-            st.markdown("### 👷 Operatör → İstasyon Atamaları")
+            st.markdown("### [2] İstasyon Yükleri")
+            st.bar_chart(station_df, x="İstasyon", y="İstasyon Yükü")
+
+            st.markdown("### [3] Operatör → İstasyon Atamaları")
+
+            worker_rows = []
+
+            for w in W:
+                if len(res["stations_of_worker"][w]) > 0:
+                    worker_rows.append({
+                        "Operatör": w,
+                        "Sorumlu İstasyonlar": str(res["stations_of_worker"][w]),
+                        "Ürün Başı Yük": round(res["worker_load_per_product"][w], 2),
+                        "Vardiya Yükü": round(res["worker_load_per_shift"][w], 2),
+                        "U (%)": round(res["worker_U"][w], 2)
+                    })
+
+            worker_df = pd.DataFrame(worker_rows)
             st.dataframe(worker_df, use_container_width=True)
 
-            st.markdown("### 📌 İstasyon Yük Grafiği")
-            st.bar_chart(station_df, x="İstasyon", y="Süre")
+            st.markdown("### [4] Operatör Toplam Yükleri ve U Değerleri")
+            st.bar_chart(worker_df, x="Operatör", y="U (%)")
 
-            st.markdown("### 📌 Operatör Verimlilik Grafiği")
-            st.bar_chart(worker_df, x="Operatör", y="Verimlilik (%)")
+            st.markdown("### [5] Mesafe Kontrolü")
+
+            d = {
+                j: {k: 2 * abs(j - k) for k in J}
+                for j in J
+            }
+
+            distance_rows = []
+
+            for w in W:
+                sts = res["stations_of_worker"][w]
+
+                if len(sts) >= 2:
+                    for a in range(len(sts)):
+                        for b in range(a + 1, len(sts)):
+                            j = sts[a]
+                            k = sts[b]
+
+                            distance_rows.append({
+                                "Operatör": w,
+                                "İstasyon Çifti": f"{j}-{k}",
+                                "Mesafe": d[j][k],
+                                "Durum": "Uygun" if d[j][k] <= L else "İhlal"
+                            })
+
+            if distance_rows:
+                distance_df = pd.DataFrame(distance_rows)
+                st.dataframe(distance_df, use_container_width=True)
+            else:
+                st.info("Birden fazla istasyona atanmış operatör yok.")
 
 else:
     st.info("Sol menüden parametreleri ayarla ve hesaplama butonuna bas.")
